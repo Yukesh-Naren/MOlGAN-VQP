@@ -25,13 +25,18 @@ def parse_args():
     parser.add_argument('--temperature', type=float, default=1.2, help='Softmax exploration temperature')
 
     # Tripartite Reward Weights
-    parser.add_argument('--alpha', type=float, default=0.4, help='Weight for Quantum Property Evaluator (R_Q)')
-    parser.add_argument('--beta', type=float, default=0.3, help='Weight for Discriminator Realism (R_D)')
-    parser.add_argument('--gamma', type=float, default=0.3, help='Weight for Chemical Property (R_prop)')
+    parser.add_argument('--alpha', type=float, default=0.3, help='Weight for Quantum Property Evaluator (R_Q)')
+    parser.add_argument('--beta', type=float, default=0.2, help='Weight for Discriminator Realism (R_D)')
+    parser.add_argument('--gamma', type=float, default=0.2, help='Weight for Chemical Property (R_prop)')
+    parser.add_argument('--delta', type=float, default=0.2, help='Weight for additive all-property multiplication term in r_pos')
     parser.add_argument('--prop_metric', type=str, default='sas', choices=['sas', 'qed', 'logp', 'np', 'dc'],
                         help='Target chemical property metric')
     parser.add_argument('--scaffold_bucket_size', type=int, default=25,
                         help='Maximum allowed occurrences per Bemis-Murcko scaffold before penalty')
+    parser.add_argument('--scaffold_minscore', type=float, default=0.3,
+                        help='Minimum composite reward score required to register a molecule in Scaffold Memory')
+    parser.add_argument('--scaffold_reset_epochs', type=int, default=3,
+                        help='Reset Scaffold Memory every N epochs (0 disables periodic reset)')
 
     # Learning Rates
     parser.add_argument('--lr_actor', type=float, default=1e-4, help='Learning rate for Actor policy')
@@ -59,6 +64,12 @@ def parse_args():
                         help='Disable REINVENT Bemis-Murcko scaffold memory penalty in reward')
     parser.add_argument('--no_tanimoto', action='store_true', default=False,
                         help='Disable in-batch Tanimoto diversity penalty in reward')
+    parser.add_argument('--no_all_prop_factor', action='store_true', default=False,
+                        help='Disable multiplicative all-property factor in reward')
+    parser.add_argument('--all_prop_mode', type=str, default='geom_mean', choices=['geom_mean', 'product'],
+                        help='Aggregation mode for multiplicative all-property factor')
+    parser.add_argument('--no_c_factor', action='store_true', default=False,
+                        help='Disable Carbon-fraction scaling factor (c_factor) in reward')
     parser.add_argument('--no_filter', action='store_true', default=False,
                         help='Disable scaffold memory and chemical alert filters in reward')
     parser.add_argument('--no_connectivity_enforce', action='store_true', default=False,
@@ -68,6 +79,10 @@ def parse_args():
 
     parser.add_argument('--reference_smiles', type=str, default=None,
                         help='Optional path to reference SMILES (e.g. data/qm9.smi) for novelty evaluation against external catalog')
+    parser.add_argument('--resume_checkpoint', type=str, default=None,
+                        help='Path to actor checkpoint (e.g. model_dir/epoch_65.pt) to resume training from')
+    parser.add_argument('--start_epoch', type=int, default=None,
+                        help='Starting epoch index when resuming (default: checkpoint epoch + 1)')
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'],
                         help='Device for training (cuda or cpu)')
 
@@ -99,8 +114,11 @@ def main():
         alpha=args.alpha,
         beta=args.beta,
         gamma=args.gamma,
+        delta=args.delta,
         prop_metric=args.prop_metric,
         scaffold_bucket_size=args.scaffold_bucket_size,
+        scaffold_minscore=args.scaffold_minscore,
+        scaffold_reset_epochs=args.scaffold_reset_epochs,
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         lr_disc=args.lr_disc,
@@ -111,12 +129,17 @@ def main():
         use_filter=not args.no_filter,
         use_scaffold_memory=not args.no_scaffold_memory,
         use_tanimoto=not args.no_tanimoto,
+        use_all_prop_factor=not args.no_all_prop_factor,
+        all_prop_mode=args.all_prop_mode,
+        use_c_factor=not args.no_c_factor,
         enforce_connectivity=not args.no_connectivity_enforce,
         use_atom_filters=not args.no_atom_filters,
         min_atoms=args.min_atoms,
         max_atoms=args.max_atoms,
         num_edge_types=args.num_edge_types,
         reference_smiles=args.reference_smiles,
+        resume_checkpoint=args.resume_checkpoint,
+        start_epoch=args.start_epoch,
         device=args.device
     )
 

@@ -75,15 +75,19 @@ class ScaffoldMemoryFilter:
     """
     REINVENT Scaffold Diversity Memory.
     Tracks Bemis-Murcko scaffolds in memory buckets to mathematically prevent mode collapse.
-    When a scaffold exceeds bucket_size (e.g. 25 occurrences), the reward is zeroed out.
+    Only molecules meeting minscore are added to memory; when a scaffold reaches
+    bucket_size (e.g. 25) occurrences, the reward is zeroed out.
     """
-    def __init__(self, bucket_size=25, penalty=0.0):
+    def __init__(self, bucket_size=25, penalty=0.0, minscore=0.3):
         self.bucket_size = bucket_size
         self.penalty = penalty
+        self.minscore = minscore
         self.memory = {}
 
-    def score_and_update(self, mol):
+    def score_and_update(self, mol, score=None):
         if mol is None:
+            return 1.0
+        if score is not None and score < self.minscore:
             return 1.0
         try:
             scaffold = MurckoScaffold.MurckoScaffoldSmiles(mol=mol)
@@ -312,31 +316,64 @@ def calculate_batch_tanimoto_diversity(mols):
     return div_factors
 
 
+def calculate_all_prop_factor(mol, mode='geom_mean'):
+    """
+    Computes a multiplicative factor combining all 5 normalized chemical properties
+    (QED, Norm SAS, Norm LogP, Norm NP, DC) in [0, 1].
+      - 'geom_mean': (qed * sas * logp * np * dc) ** (1/5), well-scaled in [0, 1] while
+                     zeroing out if any single property is 0.0.
+      - 'product':   raw product (qed * sas * logp * np * dc).
+    """
+    if mol is None:
+        return 0.0
+    if mode not in ('geom_mean', 'product'):
+        raise ValueError(f"Unsupported all_prop_mode '{mode}'. Expected 'geom_mean' or 'product'.")
+
+    qed_val = calculate_qed(mol)
+    sas_val = calculate_sas(mol, norm=True)
+    logp_val = calculate_logp(mol, norm=True)
+    np_val = calculate_np(mol, norm=True)
+    dc_val = calculate_dc(mol, norm_logp=logp_val, sas_norm=sas_val)
+
+    prod = max(0.0, qed_val * sas_val * logp_val * np_val * dc_val)
+    if mode == 'product':
+        return float(prod)
+    return float(prod ** 0.2)
+
+
 class CompositeRewardCalculator(nn.Module):
     """
     Composite Reward Function with REINVENT Mechanisms:
       1. Quantum Policy / Evaluator reward R_Q
       2. Discriminator realness probability D(G)
       3. Property objective R_prop (QED, etc.)
-      4. REINVENT Scaffold Memory Filter (Bemis-Murcko memory bucket penalty)
-      5. REINVENT Structural Alert & Strain Filters (Bredt rule, cyclopropenes, oxirenes)
-      6. In-Batch Morgan fingerprint diversity multiplier
+      4. Multiplicative all-property factor across (QED, SAS, LogP, NP, DC)
+      5. REINVENT Scaffold Memory Filter (Bemis-Murcko memory bucket penalty)
+      6. REINVENT Structural Alert & Strain Filters (Bredt rule, cyclopropenes, oxirenes)
+      7. In-Batch Morgan fingerprint diversity multiplier
     """
-    def __init__(self, quantum_evaluator=None, alpha=0.4, beta=0.3, gamma=0.3,
-                 prop_metric='qed', scaffold_bucket_size=25, use_filter=True,
-                 use_scaffold_memory=True, use_tanimoto=True):
+    def __init__(self, quantum_evaluator=None, alpha=0.3, beta=0.2, gamma=0.2, delta=0.2,
+                 prop_metric='qed', scaffold_bucket_size=25, scaffold_minscore=0.3,
+                 use_filter=True, use_scaffold_memory=True, use_tanimoto=True,
+                 use_all_prop_factor=True, all_prop_mode='geom_mean', use_c_factor=True):
         super(CompositeRewardCalculator, self).__init__()
         self.quantum_evaluator = quantum_evaluator
         self.alpha = alpha
         self.beta = beta
         self.gamma = gamma
+        self.delta = delta
         self.prop_metric = prop_metric.lower()
         self.use_filter = use_filter
         self.use_scaffold_memory = use_scaffold_memory
         self.use_tanimoto = use_tanimoto
+        self.use_all_prop_factor = use_all_prop_factor
+        self.all_prop_mode = all_prop_mode
+        self.use_c_factor = use_c_factor
 
         # REINVENT Scaffold Memory Filter to eliminate mode collapse
-        self.scaffold_filter = ScaffoldMemoryFilter(bucket_size=scaffold_bucket_size, penalty=0.0)
+        self.scaffold_filter = ScaffoldMemoryFilter(
+            bucket_size=scaffold_bucket_size, penalty=0.0, minscore=scaffold_minscore
+        )
 
     def get_property_scores(self, mols):
         scores = []
@@ -378,11 +415,18 @@ class CompositeRewardCalculator(nn.Module):
         # 3. Target Property Score R_prop in [0, 1]
         r_prop = self.get_property_scores(mols).to(device)
 
-        # 4. In-batch Tanimoto diversity multipliers
+        # 4. In-batch Tanimoto diversity and all-property multiplicative factors
         if self.use_tanimoto:
             tanimoto_factors = calculate_batch_tanimoto_diversity(mols)
         else:
             tanimoto_factors = [1.0] * batch_size
+
+        if self.use_all_prop_factor:
+            all_prop_factors = [
+                calculate_all_prop_factor(m, mode=self.all_prop_mode) for m in mols
+            ]
+        else:
+            all_prop_factors = [1.0] * batch_size
 
         # 5. Physical Stability, REINVENT Structural Alerts, and Scaffold Memory
         rewards = []
@@ -393,16 +437,20 @@ class CompositeRewardCalculator(nn.Module):
                 stable_flags.append(0.0)
                 continue
 
-            # When filters are disabled, reward pure generation based on quantum + D + prop
+            all_prop_term = self.delta * all_prop_factors[i] if self.use_all_prop_factor else 0.0
+
+            # When filters are disabled, reward pure generation based on quantum + D + prop + all_prop
             if not self.use_filter:
                 stable_flags.append(1.0)
                 r_pos = (
                     0.05 +
                     self.alpha * r_quantum[i].item() +
                     self.beta * prob_real[i].item() +
-                    self.gamma * r_prop[i].item()
+                    self.gamma * r_prop[i].item() +
+                    all_prop_term
                 )
-                rewards.append(min(1.0, max(0.0, r_pos)))
+                r_pos = min(1.0, max(0.0, r_pos))
+                rewards.append(r_pos)
                 continue
 
             n_heavy = mol.GetNumHeavyAtoms()
@@ -433,39 +481,38 @@ class CompositeRewardCalculator(nn.Module):
                 stable_flags.append(0.0)
                 continue
 
-            # REINVENT Scaffold Memory Filter: checks if scaffold bucket is saturated (if enabled)
-            scaffold_factor = 1.0
-            if self.use_scaffold_memory:
-                scaffold_factor = self.scaffold_filter.score_and_update(mol)
-                if scaffold_factor <= 0.0:
-                    rewards.append(0.0)  # Zero reward for over-sampled scaffold (forces exploration)
-                    stable_flags.append(1.0)
-                    continue
-
             # Molecule is genuine, stable organic compound
             stable_flags.append(1.0)
             c_frac = n_c / float(n_heavy)
-            c_factor = min(1.0, c_frac / 0.5)
+            c_factor = min(1.0, c_frac / 0.5) if self.use_c_factor else 1.0
 
-            # Base positive reward
+            # Base positive reward (with additive all-property multiplication term)
             r_pos = (
                 0.05 +
                 self.alpha * r_quantum[i].item() +
                 self.beta * prob_real[i].item() +
-                self.gamma * r_prop[i].item()
+                self.gamma * r_prop[i].item() +
+                all_prop_term
             ) * c_factor
 
-            # In-Batch Tanimoto Diversity Multiplier & Scaffold Factor
-            r_pos = r_pos * tanimoto_factors[i] * scaffold_factor
-            rewards.append(min(1.0, r_pos))
+            # REINVENT Scaffold Memory Filter: gate by minscore before counting/penalizing
+            scaffold_factor = 1.0
+            if self.use_scaffold_memory:
+                scaffold_factor = self.scaffold_filter.score_and_update(mol, score=r_pos)
+
+            # Tanimoto Diversity Multiplier & Scaffold Factor applied to r_pos, returned as final reward
+            r_pos = min(1.0, r_pos * tanimoto_factors[i] * scaffold_factor)
+            rewards.append(r_pos)
 
         total_reward = torch.tensor(rewards, dtype=torch.float32, device=device).view(-1, 1)
         stable_tensor = torch.tensor(stable_flags, dtype=torch.float32, device=device).view(-1, 1)
+        all_prop_tensor = torch.tensor(all_prop_factors, dtype=torch.float32, device=device).view(-1, 1)
 
         breakdown = {
             'r_quantum': r_quantum,
             'r_disc': prob_real,
             'r_prop': r_prop,
+            'r_all_prop': all_prop_tensor,
             'stable_flags': stable_tensor,
             'stability_rate': stable_tensor.mean().item(),
             'validity_rate': sum(1 for m in mols if m is not None) / float(batch_size)
